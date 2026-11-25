@@ -1,0 +1,11 @@
+# Python environments and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Built benchmark data (regenerate with code/benchmark)
+Data/processed/
+
+# OS / editor
+.DS_Store
+runs/
