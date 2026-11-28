@@ -135,4 +135,4 @@ The model tests check the D²R port against DAP-Net's original `DopplerUpsampler
 
 ## Acknowledgements
 
-This work builds on MM-Fi, mm-ADL, PointMLP, DAP-Net, ABNet and DisenQ; full citations are in the report. As stated in the report, a generative AI tool (Claude Code) helped write code, analyse results and draft the report; all code was reviewed and tested by the authors, and every reported number comes from our own experiment logs.
+This work builds on MM-Fi, mm-ADL, PointMLP, DAP-Net, ABNet and DisenQ; full citations are in the report. 
