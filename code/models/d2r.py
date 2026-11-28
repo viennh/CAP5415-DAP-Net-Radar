@@ -25,6 +25,17 @@ fill="sample" (B2 v2, 2026-11-19): DAP-Net's output is unusable on our clips. Fr
 copies of their anchor (no local geometry). "sample" draws the output slots from live
 (fast-duplicated or slow) points only, with no zero rows; use it with points = 64 so the
 clip has the same N = T x 64 as B0.
+
+gate="shuffle" (control, 2026-11-27): the gating score of each point is the |Doppler| of a random
+other point in the same frame (per-frame permutation, redrawn every forward pass). The score
+distribution, ties and fast fraction are unchanged, but which points count as fast is no longer
+tied to their motion. Doppler stays in the point features. Gain(doppler) - gain(shuffle) is the
+part of D2R that needs Doppler guidance; the rest is re-weighted resampling + FiLM capacity.
+
+film=False / resample=False (ablation, 2026-11-28; batch 4 showed shuffle ~ D2R): split the rest.
+film=False keeps the re-drawn slots but feeds the PointMLP embedding unmodulated (no fast-point
+branch); resample=False feeds the original frame points (T x P, as B0) and keeps FiLM from the
+fast points. The upsampler still runs either way, so q and fast_frac are logged as before.
 """
 
 import math
@@ -37,10 +48,11 @@ from .pointmlp import PointMLP
 
 class DopplerUpsampler(nn.Module):
     def __init__(self, doppler_idx=3, init_quantile=0.3, fast_scale=5, max_point=1024, temperature=0.5,
-                 rank_sigma_frac=0.06, shuffle=True, fill="zeros"):
+                 rank_sigma_frac=0.06, shuffle=True, fill="zeros", gate="doppler"):
         super().__init__()
         assert fill in ("zeros", "sample"), fill
-        self.fill = fill
+        assert gate in ("doppler", "shuffle"), gate
+        self.fill, self.gate = fill, gate
         self.doppler_idx, self.fast_scale, self.max_point = doppler_idx, fast_scale, max_point
         self.temperature, self.rank_sigma_frac, self.shuffle = temperature, rank_sigma_frac, shuffle
         self.logit_q = nn.Parameter(torch.tensor(math.log(init_quantile / (1 - init_quantile))))
@@ -62,6 +74,9 @@ class DopplerUpsampler(nn.Module):
         xf = x.reshape(B * T, P, C)
         d = xf[..., self.doppler_idx].abs()                                   # [N, P]
         empty = d.sum(1) == 0
+        if self.gate == "shuffle":  # same per-frame score distribution, random assignment to points
+            perm = torch.rand(d.shape, device=d.device).argsort(1)
+            d = torch.gather(d, 1, perm)
         tau = self.threshold(d)
         prob = torch.sigmoid((d - tau[:, None]) / (self.temperature + 1e-12))
         hard = d > tau[:, None]
@@ -142,20 +157,24 @@ class D2RPointMLP(nn.Module):
     """Clip [B, T, P, 5] -> D2R (DGR + MFR) -> PointMLP -> dict(emb, logits, info)."""
 
     def __init__(self, in_ch=5, num_classes=40, points=1024, fast_scale=5, quantile=0.3, embed=64,
-                 first_anchors=512, doppler_idx=3, fill="zeros"):
+                 first_anchors=512, doppler_idx=3, fill="zeros", gate="doppler", film=True, resample=True):
         super().__init__()
-        self.in_ch = in_ch
-        self.upsampler = DopplerUpsampler(doppler_idx, quantile, fast_scale, points, fill=fill)
+        self.in_ch, self.use_film, self.resample = in_ch, film, resample
+        self.upsampler = DopplerUpsampler(doppler_idx, quantile, fast_scale, points, fill=fill, gate=gate)
         self.backbone = PointMLP(in_ch=in_ch, num_classes=num_classes, embed=embed, first_anchors=first_anchors)
         self.fast_embedding = nn.Sequential(nn.Linear(in_ch, embed), nn.ReLU(inplace=True), nn.Linear(embed, embed))
         self.film = FiLM(embed, embed)
 
     def forward(self, clip):
         out, fast, info = self.upsampler(clip)
+        if not self.resample:
+            out = clip                                                         # original points, as B0
         B, T, M, C = out.shape
         pts = out.reshape(B, T * M, C)
         h = self.backbone.embedding(pts[..., : self.in_ch].transpose(1, 2))   # [B, embed, T*M]
-        c = self.fast_embedding(fast[..., : self.in_ch].reshape(B, -1, self.in_ch)).mean(1)
-        res = self.backbone.forward_features(pts[..., :3], self.film(h, c))
+        if self.use_film:
+            c = self.fast_embedding(fast[..., : self.in_ch].reshape(B, -1, self.in_ch)).mean(1)
+            h = self.film(h, c)
+        res = self.backbone.forward_features(pts[..., :3], h)
         res["info"] = info
         return res

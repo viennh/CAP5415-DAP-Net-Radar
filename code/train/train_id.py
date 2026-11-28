@@ -20,6 +20,10 @@
          batch pairs with detached features (identity/motion features unchanged from B4):
         ... --triplet-weight 1 --sampler pk --d2r --queries --activity-weight 0.01 --fusion --out runs/b5_fusion
         Test adds a "fused" scope and the mean alpha_id on same- vs cross-activity pairs.
+    B3 on the query-head base (shared vs separate on one architecture): activity CE on the
+    identity query set instead of the motion set; the motion set is then unsupervised:
+        ... --queries --activity-weight 1 --activity-on identity --out runs/b0q_shared_act_w1
+        Test also scores the activity prior [L2(f_id) ; L2(activity feature)] as with B3.
 
 Per split (runs/<name>/<split>/): config.json, log.csv, best.pt, embeddings.npz
 (sample_id, emb for gallery+probe), results.json (every gallery rule, all
@@ -80,6 +84,15 @@ def forward(model, batch, args, device):
     return model(*to_inputs(batch, args.in_ch, args.time_feature, device))
 
 
+def shared_act_head(model, args):
+    """The activity head on the identity / shared embedding (B3), or None. Without --queries it is
+    model.act_head (B3 checkpoints); with --queries --activity-on identity it is model.shared_act_head,
+    because QueryDisentangler.act_head is the motion-branch head."""
+    if args.queries:
+        return getattr(model, "shared_act_head", None)
+    return getattr(model, "act_head", None)
+
+
 @torch.no_grad()
 def embed(model, ds, args, device, extras=False):
     """-> {sample_id: identity emb}. With extras, -> {scope: {sample_id: vector}} where
@@ -93,8 +106,9 @@ def embed(model, ds, args, device, extras=False):
         r = forward(model, b, args, device)
         e = r["emb"]
         vecs = {"emb": e}
-        if extras and hasattr(model, "act_head") and not args.queries:
-            vecs["activity_prior"] = torch.cat([F.normalize(e, dim=1), F.normalize(model.act_head(e)[0], dim=1)], 1)
+        head = shared_act_head(model, args)
+        if extras and head is not None:
+            vecs["activity_prior"] = torch.cat([F.normalize(e, dim=1), F.normalize(head(e)[0], dim=1)], 1)
         if extras and "f_mot" in r:
             vecs["id_motion"] = torch.cat([F.normalize(e, dim=1), F.normalize(r["f_mot"], dim=1)], 1)
         for k, v in vecs.items():
@@ -102,6 +116,34 @@ def embed(model, ds, args, device, extras=False):
         ids += list(b["sample_id"])
     out = {k: dict(zip(ids, np.concatenate(v))) for k, v in out.items()}
     return out if extras else out["emb"]
+
+
+def build_model(args, n_ids, n_actions, n_envs, device):
+    """The model for these args (B0-B6), shared by training and train.probe_activity."""
+    if args.d2r:
+        model = D2RPointMLP(in_ch=args.in_ch, num_classes=n_ids, points=args.d2r_points,
+                            fast_scale=args.fast_scale, quantile=args.quantile, first_anchors=args.anchors,
+                            fill=args.d2r_fill, gate=args.d2r_gate, film=not getattr(args, "d2r_no_film", False),
+                            resample=not getattr(args, "d2r_no_resample", False)).to(device)
+        if args.d2r_freeze_q:  # control: q stays at --quantile (no learned Doppler threshold)
+            model.upsampler.logit_q.requires_grad_(False)
+    else:
+        model = PointMLP(in_ch=args.in_ch + int(args.time_feature), num_classes=n_ids,
+                         first_anchors=args.anchors).to(device)
+    motion_act = args.activity_weight > 0 and args.queries and args.activity_on == "motion"
+    if args.queries:  # B4: identity / motion (/ nuisance) query sets on the backbone's tokens
+        model = QueryDisentangler(model, n_ids=n_ids,
+                                  n_actions=n_actions if motion_act else 0,
+                                  n_envs=n_envs, nuisance=args.nuisance_weight > 0 or args.orth_weight > 0,
+                                  d=args.query_dim, n_queries=args.n_queries, layers=args.query_layers).to(device)
+    if args.fusion:  # B5: tiny MLP on the model, trained only through its detached pair loss
+        model.fusion = SimilarityFusion().to(device)
+    elif args.activity_weight > 0 and not args.queries:  # B3: registered on the model, checkpointed with it
+        emb_dim = model.backbone.out_dim if args.d2r else model.out_dim
+        model.act_head = ActivityHead(emb_dim, n_actions).to(device)
+    if args.activity_weight > 0 and args.queries and args.activity_on == "identity":  # B3 on the query head
+        model.shared_act_head = ActivityHead(model.out_dim, n_actions).to(device)
+    return model
 
 
 def run_split(split_name, args, manifest, device):
@@ -128,23 +170,7 @@ def run_split(split_name, args, manifest, device):
     else:
         loader = DataLoader(train_ds, batch_size=args.batch, shuffle=True, drop_last=True,
                             num_workers=args.workers)
-    if args.d2r:
-        model = D2RPointMLP(in_ch=args.in_ch, num_classes=len(train_ds.subjects), points=args.d2r_points,
-                            fast_scale=args.fast_scale, quantile=args.quantile, first_anchors=args.anchors,
-                            fill=args.d2r_fill).to(device)
-    else:
-        model = PointMLP(in_ch=args.in_ch + int(args.time_feature), num_classes=len(train_ds.subjects),
-                         first_anchors=args.anchors).to(device)
-    if args.queries:  # B4: identity / motion (/ nuisance) query sets on the backbone's tokens
-        model = QueryDisentangler(model, n_ids=len(train_ds.subjects),
-                                  n_actions=len(train_ds.actions) if args.activity_weight > 0 else 0,
-                                  n_envs=len(train_ds.envs), nuisance=args.nuisance_weight > 0 or args.orth_weight > 0,
-                                  d=args.query_dim, n_queries=args.n_queries, layers=args.query_layers).to(device)
-    if args.fusion:  # B5: tiny MLP on the model, trained only through its detached pair loss
-        model.fusion = SimilarityFusion().to(device)
-    elif args.activity_weight > 0 and not args.queries:  # B3: registered on the model, checkpointed with it
-        emb_dim = model.backbone.out_dim if args.d2r else model.out_dim
-        model.act_head = ActivityHead(emb_dim, len(train_ds.actions)).to(device)
+    model = build_model(args, len(train_ds.subjects), len(train_ds.actions), len(train_ds.envs), device)
     fusion_params = set(map(id, model.fusion.parameters())) if args.fusion else set()
     opt = torch.optim.SGD([p for p in model.parameters() if id(p) not in fusion_params],
                           lr=args.lr, momentum=0.9, weight_decay=args.wd)
@@ -180,7 +206,7 @@ def run_split(split_name, args, manifest, device):
                 active += st["active"]
             if args.activity_weight > 0:
                 a = b["action"].to(device)
-                a_logits = out_["act_logits"] if "act_logits" in out_ else model.act_head(out_["emb"])[1]
+                a_logits = out_["act_logits"] if "act_logits" in out_ else shared_act_head(model, args)(out_["emb"])[1]
                 act = F.cross_entropy(a_logits, a, label_smoothing=args.smoothing)
                 loss = loss + args.activity_weight * act
                 tot_act += act.item() * len(y)
@@ -340,9 +366,20 @@ def main(argv=None):
     ap.add_argument("--orth-weight", type=float, default=0.0, help="B6: DisenQ L_orth between identity and nuisance")
     ap.add_argument("--activity-weight", type=float, default=0.0,
                     help="B3: weight of the activity cross-entropy on the shared feature (ABNet: 0.01)")
+    ap.add_argument("--activity-on", choices=["motion", "identity"], default="motion",
+                    help="with --queries: activity CE on the motion set (B4) or on the identity set (B3 on the "
+                         "query head); ignored without --queries (always the shared feature)")
     ap.add_argument("--d2r-points", type=int, default=1024, help="points per frame after DGR (DAP-Net: 1024)")
     ap.add_argument("--d2r-fill", choices=["zeros", "sample"], default="zeros",
                     help="DGR output: zeros = DAP-Net (masked slots are zero rows); sample = live points only (B2 v2)")
+    ap.add_argument("--d2r-gate", choices=["doppler", "shuffle"], default="doppler",
+                    help="DGR gating score: doppler = |Doppler| (DAP-Net); shuffle = control, |Doppler| "
+                         "permuted among each frame's points (same fast fraction, no motion guidance)")
+    ap.add_argument("--d2r-freeze-q", action="store_true", help="control: keep the Doppler quantile q fixed")
+    ap.add_argument("--d2r-no-film", action="store_true",
+                    help="ablation: keep the re-drawn D2R slots, drop the fast-point FiLM branch")
+    ap.add_argument("--d2r-no-resample", action="store_true",
+                    help="ablation: feed the original frame points (as B0), keep FiLM from the fast points")
     ap.add_argument("--fast-scale", type=int, default=5, help="DGR fast-point duplication factor")
     ap.add_argument("--quantile", type=float, default=0.3, help="initial learnable Doppler quantile q")
     ap.add_argument("--epochs", type=int, default=60)

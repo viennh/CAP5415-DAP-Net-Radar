@@ -148,6 +148,50 @@ class D2RTests(unittest.TestCase):
         model(self.x)["logits"].sum().backward()
         self.assertNotEqual(float(model.upsampler.logit_q.grad), 0.0)
 
+    def test_shuffle_gate_keeps_fast_fraction_but_not_assignment(self):
+        from models.d2r import DopplerUpsampler
+        torch.manual_seed(0)
+        x = torch.randn(4, 8, 64, 5)
+        x[..., 3] = torch.randn(4, 8, 64)  # distinct Doppler values: no ties
+        cfg = dict(self.cfg, max_point=64)
+        up_d, up_s = DopplerUpsampler(fill="sample", **cfg), DopplerUpsampler(fill="sample", gate="shuffle", **cfg)
+        _, fast_d, info_d = up_d(x)
+        _, fast_s, info_s = up_s(x)
+        self.assertAlmostEqual(info_d["fast_frac"], info_s["fast_frac"], places=6)  # same score distribution
+        # Doppler gating selects the high-|d| points; shuffled gating does not
+        self.assertGreater(fast_d[..., 3].abs().mean().item(), fast_s[..., 3].abs().mean().item() + 0.2)
+
+    def test_freeze_q_flag(self):
+        from train.train_id import build_model, main  # noqa: F401  (import check)
+        import argparse
+        args = argparse.Namespace(d2r=True, in_ch=5, d2r_points=64, fast_scale=5, quantile=0.3, anchors=64,
+                                  d2r_fill="sample", d2r_gate="doppler", d2r_freeze_q=True, time_feature=False,
+                                  queries=False, activity_weight=0.0, activity_on="motion", fusion=False,
+                                  nuisance_weight=0.0, orth_weight=0.0)
+        model = build_model(args, 3, 2, 1, torch.device("cpu"))
+        self.assertFalse(model.upsampler.logit_q.requires_grad)
+        model(self.x)["logits"].sum().backward()
+        self.assertIsNone(model.upsampler.logit_q.grad)
+
+    def test_no_film_and_no_resample_ablations(self):
+        from models.d2r import D2RPointMLP
+        torch.manual_seed(0)
+        base = dict(in_ch=5, num_classes=3, points=self.x.shape[2], first_anchors=64, fill="sample")
+        # no FiLM: the fast-point branch gets no gradient
+        m = D2RPointMLP(**base, film=False)
+        m(self.x)["logits"].sum().backward()
+        self.assertTrue(all(p.grad is None for p in m.film.parameters()))
+        self.assertTrue(all(p.grad is None for p in m.fast_embedding.parameters()))
+        # no resample: output is deterministic given the input (no re-drawn slots), FiLM still trained
+        m = D2RPointMLP(**base, resample=False).eval()
+        with torch.no_grad():
+            a, b = m(self.x)["emb"], m(self.x)["emb"]
+        self.assertTrue(torch.allclose(a, b))
+        m.train()
+        m(self.x)["logits"].sum().backward()
+        # (gamma/beta output layers start at zero weight, so only they get gradient at init)
+        self.assertTrue(m.film.gamma[-1].weight.grad.abs().sum() > 0)
+
 
 class ActivityHeadTests(unittest.TestCase):
     def test_shapes_and_checkpoint_roundtrip(self):
