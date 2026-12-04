@@ -1,7 +1,5 @@
 # UCF Newton (SLURM) launchers
 
-Modeled on `scripts/reference/` (the PediatricCardiac Newton launchers, which ran on Newton). Same structure and function names:
-
 | File | Role |
 |---|---|
 | `common.sh` | Helpers: find conda (a module looked up by name, else `$HOME/miniforge3`/`miniconda3`/`anaconda3`), create and activate the env, install deps, node policy (`ALLOWED_NODES`, `BAD_NODES`), GPU check. |
