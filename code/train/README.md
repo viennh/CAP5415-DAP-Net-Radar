@@ -92,7 +92,7 @@ bash code/train/run_b5.sh            # -> runs/b5_fusion
 
 ## Full ABNet and DisenQ baselines (`train_full.py`)
 
-B3 and B4 borrow one idea each from ABNet and DisenQ. `train_full.py` instead runs **each method in full**, adapted to radar, as a baseline (`docs/iccv2027/experiments-iccv2027.md` E3.4, E3.5).
+B3 and B4 borrow one idea each from ABNet and DisenQ. `train_full.py` instead runs **each method in full**, adapted to radar, as a baseline (experiment plan E3.4, E3.5).
 
 * **Backbone and benchmark are fixed.** Both methods use our PointMLP backbone and the same data, normalisation, augmentation, P × K sampler, validation-based selection and evaluation as `train_id.py`, so only the method changes.
 * **Official code.** It is in `references/Activity-Biometrics` and `references/DisenQ`, both CC BY-NC-SA 4.0, with UCF patents on ABNet. Our code reimplements both methods. The only official code used is ABNet's GaitGL teacher, which is imported from the reference copy at run time.

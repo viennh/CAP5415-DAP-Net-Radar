@@ -33,7 +33,7 @@
         ... --queries --activity-weight 1 --activity-on identity --out runs/b0q_shared_act_w1
         Test also scores the activity prior [L2(f_id) ; L2(activity feature)] as with B3.
 
-ICCV 2027 plan (docs/iccv2027/experiments-iccv2027.md):
+Experiment plan:
     E5.1  --eval-seed S fixes the RNG of every validation / test embedding pass (D2R draws its points
           at random at test time); --eval-draws N also scores the mean of N draws (scope
           "mean_draws"). train.reembed applies both to saved checkpoints without training.

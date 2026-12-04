@@ -124,9 +124,9 @@ sacct -j <array> --format=JobID%16,State,ExitCode,Elapsed,NodeList
 - **A task fails the GPU check** (`ERROR: no usable GPU on evcNN`): add the node to `BAD_NODES` in `common.sh` and to the `#SBATCH --exclude` line in `train_id.slurm`, then resubmit that group.
 - **Re-running a single fold:** submit with `--array=<i>` through `submit.sh`, exporting `DATASET`, `GROUP`, `OUT_ROOT` and `TRAIN_ARGS`. Then run `python3 -m train.resummarise <OUT_ROOT>/<GROUP>`.
 
-## ICCV 2027 baselines (`submit_baselines.sh`)
+## Baselines (`submit_baselines.sh`)
 
-All baselines from `docs/iccv2027/experiments-iccv2027.md` in one command: P4Transformer (E3.1), HDNet (E3.2), LidarGait++ (E3.3), full ABNet (E3.4), full DisenQ (E3.5) and the Beyond Gait reproduction (E1.1). It holds the same 58 group jobs as `scripts/bv-ai-server/run_full_baselines.sh`, plus the Beyond Gait arrays. Each run goes through `submit_train.sh` with the right `TRAIN_MODULE` (`train.train_id` or `train.train_full`) and wall time. Groups that already have every `results.json` are skipped, so re-running only resubmits what is missing.
+All baselines from the experiment plan in one command: P4Transformer (E3.1), HDNet (E3.2), LidarGait++ (E3.3), full ABNet (E3.4), full DisenQ (E3.5) and the Beyond Gait reproduction (E1.1). It holds the same 58 group jobs as `scripts/bv-ai-server/run_full_baselines.sh`, plus the Beyond Gait arrays. Each run goes through `submit_train.sh` with the right `TRAIN_MODULE` (`train.train_id` or `train.train_full`) and wall time. Groups that already have every `results.json` are skipped, so re-running only resubmits what is missing.
 
 ```bash
 cd /home/ha813608/DAP-NET-Radar
