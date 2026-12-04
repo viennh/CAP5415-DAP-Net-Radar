@@ -27,7 +27,12 @@ def main(argv=None):
             with open(f) as fh:
                 results.append(json.load(fh))
         print(f"== {g} ({len(results)} splits: {', '.join(r['split'] for r in results)})")
-        summarise(results, g)
+        # every scope present (train_full adds method-specific ones, e.g. abnet_biometrics)
+        base = ("all", "within_env", "activity_prior", "id_motion", "fused")
+        extra = sorted({k for r in results for k, v in r.items()
+                        if k not in base and isinstance(v, dict) and any("rank1" in m for m in v.values()
+                                                                        if isinstance(m, dict))})
+        summarise(results, g, scopes=base + tuple(extra))
 
 
 if __name__ == "__main__":

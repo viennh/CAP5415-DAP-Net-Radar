@@ -54,6 +54,15 @@ class QueryDisentangler(nn.Module):
         self.id_head = nn.Sequential(nn.BatchNorm1d(d), nn.Linear(d, n_ids))
         self.act_head = nn.Sequential(nn.BatchNorm1d(d), nn.Linear(d, n_actions)) if n_actions else None
         self.env_head = nn.Sequential(nn.BatchNorm1d(d), nn.Linear(d, n_envs)) if nuisance and n_envs else None
+        self.adv_head, self.adv_lambda = None, 1.0
+
+    def add_adversary(self, n_actions, lam=1.0):
+        """E4.1: an activity classifier on f_id behind a gradient-reversal layer. The head learns to
+        read activity from f_id; the reversed gradient pushes f_id to hide it."""
+        d = self.out_dim
+        self.adv_head = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, n_actions))
+        self.adv_lambda = lam
+        return self
 
     @property
     def upsampler(self):  # D2R quantile logging
@@ -69,6 +78,13 @@ class QueryDisentangler(nn.Module):
         q = self.ln(q).reshape(B, len(self.sets), self.n_queries, -1).mean(2)  # pool each set
         f = {s: q[:, i] for i, s in enumerate(self.sets)}
         out = dict(emb=f["id"], logits=self.id_head(f["id"]), f_mot=f["mot"], info=base.get("info", {}))
+        for k in ("part_embed", "part_logits", "aux_loss"):  # backbone objectives (LidarGait++, HDNet)
+            if k in base:
+                out[k] = base[k]
+        if "part_embed" in base:  # E4.4: the backbone's own embedding, scored as a diagnostic scope
+            out["emb_backbone"] = base["emb"]
+        if self.adv_head is not None:  # E4.1: activity predicted from f_id through gradient reversal
+            out["adv_logits"] = self.adv_head(GradReverse.apply(f["id"], self.adv_lambda))
         if self.act_head is not None:
             out["act_logits"] = self.act_head(f["mot"])
         if "nui" in f:
@@ -76,6 +92,19 @@ class QueryDisentangler(nn.Module):
             if self.env_head is not None:
                 out["env_logits"] = self.env_head(f["nui"])
         return out
+
+
+class GradReverse(torch.autograd.Function):
+    """Identity forward, -lambda x gradient backward (Ganin & Lempitsky, 2015)."""
+
+    @staticmethod
+    def forward(ctx, x, lam):
+        ctx.lam = lam
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        return -ctx.lam * g, None
 
 
 def orthogonality(f_a, f_b):

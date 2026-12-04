@@ -90,6 +90,111 @@ B5 = B4 + DisenQ's adaptive fusion (`code/models/fusion.py`): s = α_id · cos(f
 bash code/train/run_b5.sh            # -> runs/b5_fusion
 ```
 
+## Full ABNet and DisenQ baselines (`train_full.py`)
+
+B3 and B4 borrow one idea each from ABNet and DisenQ. `train_full.py` instead runs **each method in full**, adapted to radar, as a baseline (`docs/iccv2027/experiments-iccv2027.md` E3.4, E3.5).
+
+* **Backbone and benchmark are fixed.** Both methods use our PointMLP backbone and the same data, normalisation, augmentation, P × K sampler, validation-based selection and evaluation as `train_id.py`, so only the method changes.
+* **Official code.** It is in `references/Activity-Biometrics` and `references/DisenQ`, both CC BY-NC-SA 4.0, with UCF patents on ABNet. Our code reimplements both methods. The only official code used is ABNet's GaitGL teacher, which is imported from the reference copy at run time.
+
+| ABNet part (CVPR 2024) | Radar version (`models/abnet_radar.py`) |
+|---|---|
+| ResNet3D-50 → F_AB, split by channel between the heads | PointMLP's 64 tokens × 1024, split by channel |
+| actor / activity query decoders → f_bb, f_ba (256), F_Ac (512) | same (16 queries, 2 pre-LN layers, d = 512); xyz encoding instead of token index |
+| BNNeck: CE + batch-hard triplet (m = 0.3) on f_bb | same |
+| **bias-less teacher**: frozen GaitGL on 64×44 silhouettes, L_KD = τ²·KL (τ = 4) | GaitGL on **radar silhouettes**: each frame's points projected to (lateral, up), cropped to the frame's height, scaled to 64 rows, centred on the mean lateral position, dilated ±2 px. Trained per split first (`teacher.pt`; Adam 1e-4, 60 epochs) |
+| **distortion branch**: elastic warp (one field per clip) changes morphology, keeps appearance; L_Dis = [D(f_ba, f_ba^D) − D(f_bb, f_bb^D) + m]₊ | smooth random 3D warp of xyz (one field per clip, 5 cm per-axis RMS); Doppler and intensity, the radar "appearance", are kept |
+| L = L_Bio + 0.01 (L_Ac + L_KD + L_Dis); Adam 3.5e-4, wd 5e-4, 150 epochs, ×0.1 every 40, P8 × K4 | same |
+| retrieval [L2 F_Ac ; L2 BN(f_bb)] | same (`all`); also `abnet_biometrics`, `abnet_appearance` (should be poor) |
+
+| DisenQ part (ICCV 2025) | Radar version (`models/disenq_radar.py`) |
+|---|---|
+| 3 query sets (biometrics, motion, non-biometrics) on one Q-Former; self-attention within each set; cross-attention every 2nd layer | same: 3 × 32 queries, 4 layers, d = 256, random init (BLIP-2 weights expect ViT tokens) |
+| frozen ViT on 8 frames + temporal position embedding + temporal attention pooling | PointMLP shared over 8 segments of 4 frames + segment embedding. Point tokens are not aligned across segments, so all 128 tokens stay in the context and are not pooled per position |
+| **text guidance** (training only): VLM prompts per branch → frozen BERT → context W[F, T_x] | structured prompts (`prompts_radar.py`). MM-Fi's RGB is not public, so biometrics text comes from the 3D skeleton (stature, shoulder and hip width, limb proportions), motion text from the activity, non-biometrics text from room or campaign; frozen BERT; same fusion |
+| BNNeck L_ID + L_Tri on F_b; 0.01 L_Act on F_m; 0.01 L_Orth (gram) on F_b vs F_b̂ | same |
+| adaptive similarity MLP, trained jointly (0.1 ranking loss) | same; features are **not** detached, unlike our B5 |
+| AdamW 1e-4, wd 0.05, 60 epochs, cosine with 1 warmup epoch, P8 × K4 | same |
+| retrieval α₁ cos_b + α₂ cos_m | same (`all`); also `disenq_biometrics`, `disenq_fixed` (0.5 / 0.5) |
+
+```bash
+# DisenQ prompt banks, once per dataset (needs `pip install transformers`; training does not)
+PYTHONPATH=code python3 -m train.prompts_radar --dataset mmfi --raw Data/Datasets/MMFi_dataset/data
+PYTHONPATH=code python3 -m train.prompts_radar --dataset mmadl
+# one run
+PYTHONPATH=code python3 -m train.train_full --method abnet  --dataset mmfi --splits mmfi_unseen_f0 ... --out runs/abnet_radar/mmfi_unseen
+PYTHONPATH=code python3 -m train.train_full --method disenq --dataset mmfi --splits mmfi_unseen_f0 ... --out runs/disenq_radar/mmfi_unseen
+# everything (24 jobs: seeds, recipe check, ablations, mm-ADL) on bv-ai-server
+GPUS="0 1" nohup bash scripts/bv-ai-server/run_full_baselines.sh > runs/logs/full_baselines.log 2>&1 &
+# or on Newton
+TRAIN_MODULE=train.train_full scripts/ucf-newton/submit_train.sh runs/abnet_radar mmfi "mmfi_unseen mmfi_heldout" --method abnet
+```
+
+* **Recipes.** `--recipe paper` (default) uses each paper's optimiser and schedule. `--recipe ours` uses B0's (SGD 0.01, cosine, 60 epochs, P16 × K4). Both are run on the unseen folds, so a weak baseline cannot be blamed on the recipe.
+* **Ablations.** ABNet: `--no-teacher`, `--no-distortion`, `--act-weight 0`, `--split shared`. DisenQ: `--no-text`, `--segments 1` (whole clip, as B4), `--orth-weight 0`, `--sim-weight 0`, `--text-drop p`.
+* **Logged per epoch:** every loss term, `id_acc`, `act_acc`, plus `alpha_bio` (DisenQ's mean biometrics weight).
+* **Apple MPS.** GaitGL's Conv3d backward returns NaN gradients on MPS (the forward is fine), so on a Mac the teacher trains on CPU. CUDA is unaffected.
+* **`--encoder hash`** in `prompts_radar.py` gives pseudo-embeddings with no download, **for smoke tests only**.
+
+## HDNet: radar gait-ID backbone baseline (`--backbone hdnet`)
+
+HDNet (Huang et al., arXiv 2211.00312, ICASSP 2023) is the strongest mmWave gait-ID backbone that Beyond Gait reproduces (its Table VII: 67.7 % ID on mm-ADL, 80.8 % on mmGait-10; SRPNet reaches 56.3 % and 35.3 %). It replaces PointMLP and keeps B1's objective (identity CE + cross-activity triplet, P × K) and recipe, so only the backbone changes. Experiment E3.2.
+
+| HDNet part (paper) | Here (`models/hdnet.py`) |
+|---|---|
+| T frames × N = 16 FPS points, (x, y, z, v) | our 32 frames, FPS to 16 points per frame, (x, y, z, Doppler); `--hdnet-in-ch 5` adds intensity |
+| **point flow**: 1-NN of each point in the next frame, f = (x, y, z, v_next − v) | same; the last frame gets 0 |
+| per-frame **AdaptConv** (adaptive kernels from [f_i, f_j − f_i] applied to [x_i, x_j − x_i]), separate weights per stream | 2 AdaptConv layers (32, 64) + EdgeConv 128, k = 8, kNN on xyz then on features; max + mean pool to 256 |
+| **Dynamic Frame Sampling**: MLP → keep/drop → Gumbel-softmax mask, L_mask = (t − mean mask)², mask starts at 1 | hard Gumbel (straight-through, τ = 1), t = 0.7, β = 1; starts at ~88 % kept so the gate has a gradient; argmax at test time |
+| **Transformer** temporal aggregator, mean pool, MLP classifier, NLL | 2 pre-LN layers, d = 256, 4 heads, learned frame embedding, mean over kept frames → 256-d embedding |
+
+The paper gives no layer widths, k, Transformer size, DFS settings or training recipe, and no code. Those values are ours, as listed above; Beyond Gait faced the same gaps. Ablations: `--hdnet-no-flow`, `--hdnet-no-dfs` (the paper's Table 3 rows), `--hdnet-points 64`. Each epoch logs `keep` (the share of frames DFS kept) and `mask_loss`. The model has 2.0M parameters (PointMLP: 13.2M).
+
+```bash
+PYTHONPATH=code python3 -m train.train_id --dataset mmfi --splits mmfi_unseen_f0 ... \
+    --backbone hdnet --triplet-weight 1 --sampler pk --out runs/hdnet_s0/mmfi_unseen
+```
+
+## P4Transformer: point-cloud video backbone baseline (`--backbone p4t`)
+
+PointMLP treats a 32-frame clip as one static cloud. P4Transformer (Fan et al., CVPR 2021) is the standard point-cloud *video* backbone: point 4D convolution over short space-time tubes, then a Transformer over all space-time tokens. Experiment E3.1. [`models/p4transformer.py`](../models/p4transformer.py) is a pure-PyTorch port of the official code (`references/P4Transformer`, MIT), which needs CUDA pointnet2 ops. It keeps B1's objective, so only the backbone changes.
+
+| Part (official `msr.py`, `point_4d_convolution.py`) | Here |
+|---|---|
+| P4DConv tube embedding: replicate padding [1, 0], kernel 3, stride 2; FPS anchors on the centre frame; ball query per window frame; [Δxyz, Δt] → 1×1 conv; max over neighbours and window | same. Ball query follows `ball_query_gpu.cu` exactly: hits in index order, the first hit repeated, no hit → index 0 (unit-tested) |
+| 4D position embedding Conv1d(4 → dim) on [x, y, z, t], t = 1 … T′, added | same |
+| 5 pre-norm blocks, dim 1024, 8 heads × 128, MLP 2048, attention output Linear → GELU, dropout 0; max over tokens; LN-Linear-GELU-Linear head | same (44.2M parameters) |
+| 24 frames × 2048 points, 64 anchors per frame, radius 0.7 (≈ 0.21 m) | our 32 × 64: 16 anchors per frame, 16 × 16 = 256 tokens; radius 0.3 m (sparser radar frames) |
+| xyz only (`in_planes = 0`) | same by default; `--p4-in-planes 2` adds Doppler and intensity via `conv_f` |
+| SGD 0.01, 10 warmup epochs, steps at 20 and 30, 50 epochs; per-axis scale 0.9–1.1 | B1's SGD 0.01 cosine, 60 epochs, plus `--warmup 10`; no scaling, since it would remove stature |
+
+Its 1024-d max-pooled output is the identity embedding, the same width as PointMLP's. The tokens and anchor positions are exposed, so `--queries` puts our query head on a temporal backbone. That combination is a candidate for E4.2 (temporal modelling). `--p4-dim 512` gives 11.1M parameters, as a capacity control against PointMLP's 13.2M.
+
+```bash
+PYTHONPATH=code python3 -m train.train_id --dataset mmfi --splits mmfi_unseen_f0 ... \
+    --backbone p4t --triplet-weight 1 --sampler pk --warmup 10 --out runs/p4t_s0/mmfi_unseen
+```
+
+## LidarGait++: size-aware point-based gait ID (`--backbone lidargait`)
+
+LidarGait++ (Shen et al., CVPR 2025) is the strongest point-based LiDAR gait-ID model: Set Abstraction layers, pyramid point pooling over height bins, and *size awareness*, i.e. metric height kept alongside a scale-normalised shape. Experiment E3.3. [`models/lidargait.py`](../models/lidargait.py) ports the official OpenGait code (`references/OpenGait`: `lidargaitv2.py`, `lidargaitv2_utils.py`, `PointCloudsTransform`, `configs/lidargaitv2/lidargaitv2_sustech1k.yaml`).
+
+| Part (OpenGait) | Here |
+|---|---|
+| each cloud: xyz → unit sphere, plus a 4th channel h = z − min z (metric height) | same |
+| 4 SA layers: FPS → kNN 32, [Δxyz, Δh] / radius (0.1, 0.2, 0.4), MLPs (2C,2C,4C) … (16C,16C,256), C = 16; SA4 groups all points with absolute [xyz, h] | same |
+| PPP_HAP: points binned by h over [0, 2] m into 1 + 2 + 4 + 8 + 16 = 31 parts, max + mean | same (unit-tested) |
+| max over frames, SeparateFCs 31 × 256 → 256 (embedding), SeparateBNNecks with cosine logits | same; the embedding is the 7936-d flattened output, retrieved by cosine (OpenGait: Euclidean) |
+| loss: part-wise triplet (all pairs, m = 0.2) + 0.1 × part-wise CE (scale 31, smoothing 0.1); SGD 0.1, wd 5e-4 | `--lg-own-loss --ce-weight 0 --lr 0.1 --wd 5e-4`. The default is B1's objective, so only the backbone changes, as for the other backbones |
+| 10 frames × 1024 LiDAR points per frame; FPS 512 / 256 / 128 | radar frames hold ~20–30 real points (64 slots), so one cloud = 4 frames (8 segments × 256 points), FPS 128 / 64 / 32 (the paper's ratios). `--lg-segments 32` is the literal per-frame variant (64 points; FPS 32 / 16 / 8; kNN 16) |
+
+The model has 2.4M parameters. Size awareness is checked by a unit test: the same shape scaled by 1.3 gives a different embedding, while the unit-sphere xyz stays identical.
+
+```bash
+PYTHONPATH=code python3 -m train.train_id --dataset mmfi --splits mmfi_unseen_f0 ... \
+    --backbone lidargait --triplet-weight 1 --sampler pk --out runs/lidargait_s0/mmfi_unseen
+```
+
 ## Setup (B0, shared by B1–B5)
 
 | Item | B0 default | Notes |

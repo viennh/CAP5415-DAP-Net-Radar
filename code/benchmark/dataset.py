@@ -63,9 +63,50 @@ def augment_clip(x, valid, rng, max_rot_deg=10.0, jitter=0.05, drop=0.1):
     return x
 
 
+POINT_AUGS = ("none", "redraw", "dup", "drop")
+
+
+def point_augment(x, valid, rng, kind, p=0.3, fast_scale=5):
+    """E4.3: point-level augmentations of the training clip, per valid frame (train time only).
+    Frames hold ~23 unique points in 64 slots (resampled), so every variant only re-weights or
+    removes real points; none adds new coordinates.
+      redraw  re-draw all P slots uniformly with replacement from the frame's unique points
+              (the part of D2R that carries its gain: random re-drawing, without Doppler)
+      dup     plain random duplication: a random share p of the unique points is copied
+              fast_scale times, then P slots are drawn from the merged set (D2R's DGR with a
+              random gate, no Doppler, no FiLM)
+      drop    dropout only: a share p of the slots is replaced by copies of the remaining ones
+    """
+    if kind == "none":
+        return x
+    x = x.copy()
+    t, P = x.shape[:2]
+    for k in np.flatnonzero(valid):
+        if kind == "drop":
+            d = rng.random(P) < p
+            if d.any() and (~d).any():
+                x[k, d] = x[k, rng.choice(np.flatnonzero(~d), d.sum())]
+            continue
+        uniq = np.unique(x[k], axis=0)
+        if len(uniq) < 2:
+            continue
+        if kind == "redraw":
+            x[k] = uniq[rng.integers(0, len(uniq), P)]
+        elif kind == "dup":
+            fast = rng.random(len(uniq)) < p
+            pool = np.concatenate([np.repeat(uniq[fast], fast_scale, 0), uniq[~fast]])
+            x[k] = pool[rng.integers(0, len(pool), P)]
+        else:
+            raise ValueError(kind)
+    return x
+
+
 class RadarClips(Dataset):
     def __init__(self, processed, dataset, sample_ids, mode="pad", norm="biometric", augment=False,
-                 T=32, P=64, seed=0):
+                 T=32, P=64, seed=0, point_aug="none", point_aug_p=0.3, tta="none", tta_p=0.3):
+        """tta (E4.3, test-time augmentation): applies point_augment(kind=tta) to every clip with
+        augment=False too, from an RNG keyed by (tta_seed, index), so a pass is reproducible whatever
+        the worker count; set .tta_seed before each pass (train.train_id.embed does, per draw)."""
         d = os.path.join(processed, dataset)
         man = pd.read_csv(os.path.join(d, "manifest.csv")).set_index("sample_id", drop=False)
         with open(os.path.join(d, "build_info.json")) as f:
@@ -75,6 +116,10 @@ class RadarClips(Dataset):
         idx = self.man["index"].values
         self.points, self.valid = z[f"points_{mode}"][idx], z[f"valid_{mode}"][idx]
         self.norm, self.augment, self.rng = norm, augment, np.random.default_rng(seed)
+        assert point_aug in POINT_AUGS, point_aug
+        self.point_aug, self.point_aug_p = point_aug, point_aug_p
+        assert tta in POINT_AUGS, tta
+        self.tta, self.tta_p, self.tta_seed = tta, tta_p, 0
         self.subjects = sorted(self.man.subject.unique())
         self.actions = sorted(self.man.action.unique())
         self.envs = sorted(self.man.env.unique())
@@ -90,6 +135,9 @@ class RadarClips(Dataset):
         x = normalise(x, valid, self.norm, self.info["scales"])
         if self.augment:
             x = augment_clip(x, valid, self.rng)
+            x = point_augment(x, valid, self.rng, self.point_aug, self.point_aug_p)
+        elif self.tta != "none":
+            x = point_augment(x, valid, np.random.default_rng([self.tta_seed, i]), self.tta, self.tta_p)
         return dict(points=torch.from_numpy(x), valid=torch.from_numpy(valid.copy()),
                     length=int(self.man.at[i, "length"]), id=int(self.subject_idx[i]),
                     action=int(self.action_idx[i]), env=int(self.env_idx[i]),
